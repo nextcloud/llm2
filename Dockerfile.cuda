@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: 2024 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
-FROM docker.io/nvidia/cuda:13.3.1-cudnn-devel-ubuntu24.04
+
+# ---- Build stage: development tools live only here ----
+FROM docker.io/ubuntu:24.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt update
-RUN apt-get update --fix-missing
-RUN apt install -y pipx build-essential git vim curl
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends python3 python3-venv pipx build-essential git curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 RUN pipx install poetry
 
 # Download and install FRP client with checksum verification
@@ -40,27 +42,49 @@ RUN set -ex; \
     rm -rf /tmp/frp_${FRP_VERSION}_linux_${FRP_ARCH} /tmp/frp.tar.gz; \
     echo "FRP client installed successfully"
 
-ENV DEBIAN_FRONTEND=dialog
 ENV PATH="/root/.local/bin:${PATH}"
-ENV CMAKE_ARGS="-DGGML_CUDA=on"
+# Create the virtualenv at /app/.venv so it can be copied into the runtime stage
+ENV POETRY_VIRTUALENVS_IN_PROJECT=true
 
 WORKDIR /app
 
-# Install requirements
 COPY pyproject.toml .
 COPY poetry.lock .
+
+RUN poetry install --only main --no-root
+
+# ---- Runtime stage ----
+# The xllamacpp cu132 wheel links against the system CUDA runtime and cuBLAS, which the
+# runtime image provides; no compiler or CUDA toolkit is needed.
+FROM docker.io/nvidia/cuda:13.3.1-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# python3 must match the interpreter the virtualenv was created with in the build stage.
+# procps provides pgrep for healthcheck.sh.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends python3 libgomp1 procps ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+ENV DEBIAN_FRONTEND=dialog
+ENV PATH="/app/.venv/bin:${PATH}"
+
+RUN ln -s /usr/local/cuda/compat/libcuda.so.1 /usr/lib/x86_64-linux-gnu/
+
+COPY --from=builder /usr/local/bin/frpc /usr/local/bin/frpc
+COPY --from=builder /app/.venv /app/.venv
+
+WORKDIR /app
+
 COPY healthcheck.sh .
 COPY --chmod=775 start.sh /
-
-RUN poetry install --only main
-RUN ln -s /usr/local/cuda/compat/libcuda.so.1 /usr/lib/x86_64-linux-gnu/
 
 ADD lib /app/lib
 ADD models /app/models
 ADD default_config /app/default_config
 
 WORKDIR /app/lib
-ENTRYPOINT ["/start.sh", "poetry", "run", "python3", "main.py"]
+ENTRYPOINT ["/start.sh", "python3", "main.py"]
 
 LABEL org.opencontainers.image.source=https://github.com/nextcloud/llm2
 HEALTHCHECK --interval=2s --timeout=2s --retries=300 CMD /app/healthcheck.sh
