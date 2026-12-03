@@ -7,7 +7,7 @@ FROM docker.io/ubuntu:24.04 AS builder
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends python3 python3-venv pipx build-essential git curl ca-certificates && \
+    apt-get install -y --no-install-recommends python3.12 python3.12-venv pipx build-essential git curl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 RUN pipx install poetry
 
@@ -51,7 +51,7 @@ WORKDIR /app
 COPY pyproject.toml .
 COPY poetry.lock .
 
-RUN poetry install --only main --no-root
+RUN poetry env use python3.12 && poetry install --only main --no-root
 
 # ---- Runtime stage ----
 # The xllamacpp cu132 wheel links against the system CUDA runtime and cuBLAS, which the
@@ -60,10 +60,10 @@ FROM docker.io/nvidia/cuda:13.3.1-runtime-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# python3 must match the interpreter the virtualenv was created with in the build stage.
+# python3.12 must match the interpreter the virtualenv was created with in the build stage.
 # procps provides pgrep for healthcheck.sh.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends python3 libgomp1 procps ca-certificates && \
+    apt-get install -y --no-install-recommends python3.12 libgomp1 procps ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 ENV DEBIAN_FRONTEND=dialog
