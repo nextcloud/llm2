@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: 2024 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
-FROM docker.io/rocm/dev-ubuntu-24.04:6.4.3
+
+# ---- Build stage: development tools live only here ----
+FROM docker.io/ubuntu:24.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt update
-RUN apt-get update --fix-missing
-RUN apt install -y pipx build-essential git vim curl
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends python3.12 python3.12-venv pipx build-essential git curl ca-certificates gnupg && \
+    rm -rf /var/lib/apt/lists/*
 RUN pipx install poetry
 
 # Download and install FRP client with checksum verification
@@ -40,28 +42,66 @@ RUN set -ex; \
     rm -rf /tmp/frp_${FRP_VERSION}_linux_${FRP_ARCH} /tmp/frp.tar.gz; \
     echo "FRP client installed successfully"
 
-ENV DEBIAN_FRONTEND=dialog
 ENV PATH="/root/.local/bin:${PATH}"
+# Create the virtualenv at /app/.venv so it can be copied into the runtime stage
+ENV POETRY_VIRTUALENVS_IN_PROJECT=true
 
 WORKDIR /app
 
-# Install requirements
 COPY pyproject.toml .
 COPY poetry.lock .
+
+RUN poetry env use python3.12 && poetry install --only main --no-root
+# pyproject.toml pins the cu132 wheel; swap to the matching ROCm wheel.
+RUN poetry run pip install --no-cache-dir --force-reinstall --no-deps \
+    --index-url https://xorbitsai.github.io/xllamacpp/whl/rocm-6.4.1 xllamacpp
+
+# Fetch the ROCm apt signing key here so the runtime stage needs neither curl nor gpg
+RUN curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor -o /rocm.gpg
+
+# ---- Runtime stage ----
+FROM docker.io/ubuntu:24.04
+
+# Must match the ROCm version of the xllamacpp wheel index above, since the wheel bundles
+# rocBLAS/hipBLASLt from that release and loads the Tensile kernels installed here.
+ARG ROCM_VERSION=6.4.1
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# The xllamacpp ROCm wheel bundles the HIP runtime and math libraries, but rocBLAS and
+# hipBLASLt load their precompiled GPU kernels (Tensile libraries) from /opt/rocm,
+# so install those runtime packages without the ROCm development toolchain.
+# python3.12 must match the interpreter the virtualenv was created with in the build stage.
+# procps provides pgrep for healthcheck.sh.
+COPY --from=builder /rocm.gpg /etc/apt/keyrings/rocm.gpg
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/${ROCM_VERSION} noble main" \
+        > /etc/apt/sources.list.d/rocm.list && \
+    printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' > /etc/apt/preferences.d/rocm-pin-600 && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends python3.12 procps rocblas hipblaslt && \
+    rm -rf /var/lib/apt/lists/*
+
+ENV DEBIAN_FRONTEND=dialog
+ENV PATH="/app/.venv/bin:${PATH}"
+ENV ROCBLAS_TENSILE_LIBPATH=/opt/rocm/lib/rocblas/library
+ENV HIPBLASLT_TENSILE_LIBPATH=/opt/rocm/lib/hipblaslt/library
+
+COPY --from=builder /usr/local/bin/frpc /usr/local/bin/frpc
+COPY --from=builder /app/.venv /app/.venv
+
+WORKDIR /app
+
 COPY healthcheck.sh .
 COPY --chmod=775 start.sh /
-
-RUN poetry install --only main
-# pyproject.toml pins the cu132 wheel; swap to the matching ROCm wheel.
-RUN poetry run pip install --force-reinstall --no-deps \
-    --index-url https://xorbitsai.github.io/xllamacpp/whl/rocm-6.4.1 xllamacpp
 
 ADD lib /app/lib
 ADD models /app/models
 ADD default_config /app/default_config
 
 WORKDIR /app/lib
-ENTRYPOINT ["/start.sh", "poetry", "run", "python3", "main.py"]
+ENTRYPOINT ["/start.sh", "python3", "main.py"]
 
 LABEL org.opencontainers.image.source=https://github.com/nextcloud/llm2
 HEALTHCHECK --interval=2s --timeout=2s --retries=300 CMD /app/healthcheck.sh
