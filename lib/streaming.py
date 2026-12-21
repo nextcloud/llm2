@@ -92,6 +92,7 @@ class StreamContext:
     current_output: dict[str, Any] = field(default_factory=dict)
     _last_emit_at: float = field(default=0.0, init=False)
     _last_emitted_output: dict[str, Any] | None = field(default=None, init=False)
+    _pending_progress: set[asyncio.Task] = field(default_factory=set, init=False)
 
     @property
     def enabled(self) -> bool:
@@ -144,9 +145,19 @@ class StreamContext:
             return True
         result = self.progress_callback(progress)
         if asyncio.iscoroutine(result):
-            asyncio.ensure_future(result)
+            task = asyncio.ensure_future(result)
+            self._pending_progress.add(task)
+            task.add_done_callback(self._pending_progress.discard)
             return True
         return result
+
+    async def flush_progress(self) -> None:
+        # Progress sends are detached so the processor keeps working, but the
+        # terminal result must not overtake them: a late progress update marks
+        # a finished task as running again on the Nextcloud side.
+        pending = tuple(self._pending_progress)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def run_runnable_with_streaming(
