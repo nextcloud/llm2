@@ -9,6 +9,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [2.9.1] - 2026-12-22
+
+### Changed
+
+- Remove build tools and development packages from the Docker images
+- Pin Python version to 3.12 in the Docker images
+
+### Fixed
+
+- Align the ROCm version in the ROCm Docker image with the xllamacpp wheel (6.4.1)
+
 ## [2.9.0] - 2026-11-19
 
 ### Added
