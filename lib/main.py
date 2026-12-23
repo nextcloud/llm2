@@ -140,6 +140,7 @@ async def handle_task(task: dict, provider: dict, nc: AsyncNextcloudApp, task_pr
         NUM_RUNNING_TASKS += 1
 
     try:
+        stream_context: StreamContext | None = None
         await log(nc, LogLvl.INFO, f"Processing: {task_processor_name}")
 
         task_processor_loader = task_processors.get(task_processor_name)
@@ -164,12 +165,14 @@ async def handle_task(task: dict, provider: dict, nc: AsyncNextcloudApp, task_pr
             await user_nc.set_user(user_id)
         stream_context = StreamContext(
             stream_result=stream_result.send if stream_result.enabled else None,
-            progress_callback=stream_result.set_progress if stream_result.enabled else None,
+            # Progress uses its own OCS endpoint and does not require streaming
+            progress_callback=stream_result.set_progress,
             nc=user_nc,
         )
 
         time_start = time.perf_counter()
         result = await processor(task.get("input"), context=stream_context)
+        await stream_context.flush_progress()
         await log(nc, LogLvl.INFO, f"Done in {round(time.perf_counter() - time_start, 2)}s: {result}")
         await nc.providers.task_processing.report_result(task["id"], result)
 
@@ -180,6 +183,8 @@ async def handle_task(task: dict, provider: dict, nc: AsyncNextcloudApp, task_pr
         tb_str = ''.join(traceback.format_exception(e))
         await log(nc, LogLvl.ERROR, f"Error handling task: {tb_str}")
         try:
+            if stream_context is not None:
+                await stream_context.flush_progress()
             await nc.providers.task_processing.report_result(task["id"], error_message=str(e))
         except (NextcloudException, RequestException):
             pass
